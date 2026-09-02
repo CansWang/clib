@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+"""Show the shortcut map embedded in the installed my-action script."""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+BEGIN = "# BEGIN_MY_ACTION_SHORTCUTS"
+END = "# END_MY_ACTION_SHORTCUTS"
+
+
+@dataclass(frozen=True)
+class Shortcut:
+    kind: str
+    key: str
+    action: str
+    label: str
+    command: str = ""
+    workspace: int | None = None
+
+
+def parse_range(text: str) -> list[int]:
+    if ".." in text:
+        start, end = text.split("..", 1)
+        return list(range(int(start), int(end) + 1))
+    return [int(text)]
+
+
+def substitute(text: str, *, my_action: Path, my_shortcuts: Path, n: int | None) -> str:
+    result = text.replace("{my_action}", str(my_action))
+    result = result.replace("{my_shortcuts}", str(my_shortcuts))
+    if n is not None:
+        result = result.replace("{n}", str(n))
+    return result
+
+
+def read_metadata(action_file: Path) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    in_block = False
+    for raw_line in action_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if line == BEGIN:
+            in_block = True
+            continue
+        if line == END:
+            return records
+        if not in_block:
+            continue
+        if not line.startswith("#"):
+            continue
+        payload = line[1:].strip()
+        if not payload:
+            continue
+        try:
+            records.append(json.loads(payload))
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"{action_file}: invalid shortcut metadata: {exc}") from exc
+    raise SystemExit(f"{action_file}: missing {BEGIN}/{END} metadata block")
+
+
+def expand_shortcuts(action_file: Path) -> list[Shortcut]:
+    records = read_metadata(action_file)
+    my_action = action_file
+    my_shortcuts = action_file.with_name("my-shortcuts")
+    shortcuts: list[Shortcut] = []
+
+    for record in records:
+        kind = str(record.get("type", ""))
+        workspace_text = str(record.get("workspace", ""))
+        workspace_values: list[int | None] = parse_range(workspace_text) if workspace_text else [None]
+
+        for n in workspace_values:
+            key = substitute(str(record.get("key", "")), my_action=my_action, my_shortcuts=my_shortcuts, n=n)
+            action = substitute(str(record.get("action", "")), my_action=my_action, my_shortcuts=my_shortcuts, n=n)
+            label = substitute(str(record.get("label", action)), my_action=my_action, my_shortcuts=my_shortcuts, n=n)
+            command = substitute(str(record.get("command", "")), my_action=my_action, my_shortcuts=my_shortcuts, n=n)
+            shortcuts.append(Shortcut(kind=kind, key=key, action=action, label=label, command=command, workspace=n))
+
+    return shortcuts
+
+
+def print_plain(shortcuts: list[Shortcut]) -> None:
+    rows = [("Key", "Action", "Command")]
+    rows.extend((s.key, s.label, s.command or s.kind) for s in shortcuts)
+    widths = [max(len(row[i]) for row in rows) for i in range(3)]
+    for idx, row in enumerate(rows):
+        print("  ".join(row[i].ljust(widths[i]) for i in range(3)))
+        if idx == 0:
+            print("  ".join("-" * widths[i] for i in range(3)))
+
+
+def shortcut_tokens(key: str) -> list[str]:
+    tokens: list[str] = []
+    idx = 0
+    while idx < len(key):
+        if key[idx] == "<":
+            end = key.find(">", idx)
+            if end == -1:
+                break
+            tokens.append(key[idx + 1:end])
+            idx = end + 1
+            continue
+        end = key.find("<", idx)
+        if end == -1:
+            tokens.append(key[idx:])
+            break
+        tokens.append(key[idx:end])
+        idx = end
+    return [token for token in tokens if token]
+
+
+def normalize_key_id(token: str) -> str:
+    lookup = {
+        "primary": "ctrl",
+        "control": "ctrl",
+        "ctrl": "ctrl",
+        "super": "super",
+        "meta": "super",
+        "alt": "alt",
+        "shift": "shift",
+        "return": "return",
+        "enter": "return",
+        "space": "space",
+        "page_up": "pageup",
+        "page_down": "pagedown",
+    }
+    lowered = token.lower()
+    return lookup.get(lowered, lowered)
+
+
+def shortcut_key_ids(shortcut: Shortcut) -> list[str]:
+    seen: set[str] = set()
+    key_ids: list[str] = []
+    for token in shortcut_tokens(shortcut.key):
+        key_id = normalize_key_id(token)
+        if key_id not in seen:
+            seen.add(key_id)
+            key_ids.append(key_id)
+    return key_ids
+
+
+def shortcuts_for_keys(shortcuts: list[Shortcut]) -> dict[str, list[int]]:
+    by_key: dict[str, list[int]] = {}
+    for index, shortcut in enumerate(shortcuts):
+        for key_id in shortcut_key_ids(shortcut):
+            by_key.setdefault(key_id, []).append(index)
+    return by_key
+
+
+def shortcut_group(shortcut: Shortcut) -> str:
+    if shortcut.kind == "custom":
+        return "Custom command"
+    if shortcut.kind == "gnome-switch":
+        return "Workspace jump"
+    if shortcut.kind == "gnome-move":
+        return "Move window"
+    return shortcut.kind
+
+
+def keyboard_rows() -> list[list[tuple[str, str, float]]]:
+    return [
+        [
+            ("escape", "Esc", 1.2),
+            ("1", "1", 1.0),
+            ("2", "2", 1.0),
+            ("3", "3", 1.0),
+            ("4", "4", 1.0),
+            ("5", "5", 1.0),
+            ("6", "6", 1.0),
+            ("7", "7", 1.0),
+            ("8", "8", 1.0),
+            ("9", "9", 1.0),
+            ("0", "0", 1.0),
+            ("minus", "-", 1.0),
+            ("equal", "=", 1.0),
+            ("backspace", "Backspace", 2.0),
+        ],
+        [
+            ("tab", "Tab", 1.5),
+            ("q", "Q", 1.0),
+            ("w", "W", 1.0),
+            ("e", "E", 1.0),
+            ("r", "R", 1.0),
+            ("t", "T", 1.0),
+            ("y", "Y", 1.0),
+            ("u", "U", 1.0),
+            ("i", "I", 1.0),
+            ("o", "O", 1.0),
+            ("p", "P", 1.0),
+            ("bracketleft", "[", 1.0),
+            ("bracketright", "]", 1.0),
+            ("backslash", "\\", 1.5),
+        ],
+        [
+            ("capslock", "Caps", 1.8),
+            ("a", "A", 1.0),
+            ("s", "S", 1.0),
+            ("d", "D", 1.0),
+            ("f", "F", 1.0),
+            ("g", "G", 1.0),
+            ("h", "H", 1.0),
+            ("j", "J", 1.0),
+            ("k", "K", 1.0),
+            ("l", "L", 1.0),
+            ("semicolon", ";", 1.0),
+            ("quote", "'", 1.0),
+            ("return", "Return", 2.2),
+        ],
+        [
+            ("shift", "Shift", 2.3),
+            ("z", "Z", 1.0),
+            ("x", "X", 1.0),
+            ("c", "C", 1.0),
+            ("v", "V", 1.0),
+            ("b", "B", 1.0),
+            ("n", "N", 1.0),
+            ("m", "M", 1.0),
+            ("comma", ",", 1.0),
+            ("period", ".", 1.0),
+            ("slash", "/", 1.0),
+            ("shift", "Shift", 2.6),
+        ],
+        [
+            ("ctrl", "Ctrl", 1.5),
+            ("super", "Super", 1.4),
+            ("alt", "Alt", 1.3),
+            ("space", "Space", 6.0),
+            ("alt", "Alt", 1.3),
+            ("super", "Super", 1.4),
+            ("ctrl", "Ctrl", 1.5),
+        ],
+    ]
+
+
+def cache_html_path() -> Path:
+    cache_base = os.environ.get("XDG_CACHE_HOME")
+    if cache_base:
+        base = Path(cache_base)
+    else:
+        base = Path.home() / ".cache"
+    return base / "clib" / "my-shortcuts" / "shortcuts.html"
+
+
+def shortcut_payload(shortcuts: list[Shortcut]) -> list[dict[str, object]]:
+    payload: list[dict[str, object]] = []
+    for index, shortcut in enumerate(shortcuts):
+        payload.append(
+            {
+                "index": index,
+                "kind": shortcut.kind,
+                "group": shortcut_group(shortcut),
+                "key": shortcut.key,
+                "keys": shortcut_key_ids(shortcut),
+                "action": shortcut.action,
+                "label": shortcut.label,
+                "command": shortcut.command or shortcut.kind,
+                "workspace": shortcut.workspace,
+            }
+        )
+    return payload
+
+
+def render_keyboard(by_key: dict[str, list[int]]) -> str:
+    rendered_rows: list[str] = []
+    for row in keyboard_rows():
+        rendered_keys: list[str] = []
+        for key_id, label, width in row:
+            active = key_id in by_key
+            classes = "key active" if active else "key"
+            count = len(by_key.get(key_id, []))
+            badge = f'<span class="badge">{count}</span>' if active else ""
+            rendered_keys.append(
+                '<button class="{classes}" data-key="{key_id}" style="--w:{width}" type="button">'
+                '<span>{label}</span>{badge}</button>'.format(
+                    classes=classes,
+                    key_id=html.escape(key_id, quote=True),
+                    width=width,
+                    label=html.escape(label),
+                    badge=badge,
+                )
+            )
+        rendered_rows.append(f'<div class="keyboard-row">{"".join(rendered_keys)}</div>')
+    return "\n".join(rendered_rows)
+
+
+def render_shortcut_rows(shortcuts: list[Shortcut]) -> str:
+    rows: list[str] = []
+    for index, shortcut in enumerate(shortcuts):
+        command = shortcut.command or shortcut.kind
+        rows.append(
+            '<button class="shortcut-row" type="button" data-index="{index}">'
+            '<span class="shortcut-key">{key}</span>'
+            '<span class="shortcut-label">{label}</span>'
+            '<span class="shortcut-group">{group}</span>'
+            '<span class="shortcut-command">{command}</span>'
+            "</button>".format(
+                index=index,
+                key=html.escape(shortcut.key),
+                label=html.escape(shortcut.label),
+                group=html.escape(shortcut_group(shortcut)),
+                command=html.escape(command),
+            )
+        )
+    return "\n".join(rows)
+
+
+def render_html(shortcuts: list[Shortcut], action_file: Path) -> str:
+    by_key = shortcuts_for_keys(shortcuts)
+    payload = shortcut_payload(shortcuts)
+    data_json = json.dumps(payload, indent=2)
+    source = html.escape(str(action_file))
+    keyboard = render_keyboard(by_key)
+    rows = render_shortcut_rows(shortcuts)
+    count = len(shortcuts)
+
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keyboard Shortcuts</title>
+<style>
+:root {{
+  color-scheme: light dark;
+  --bg: #f6f7f9;
+  --fg: #1f2933;
+  --muted: #637083;
+  --line: #d8dee8;
+  --panel: #ffffff;
+  --key: #eef2f7;
+  --key-border: #c9d2df;
+  --active: #1d7a8c;
+  --active-2: #f0b429;
+  --selected: #203647;
+  --selected-fg: #ffffff;
+  --shadow: 0 14px 34px rgba(31, 41, 51, 0.12);
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg: #111827;
+    --fg: #e5e7eb;
+    --muted: #a8b3c3;
+    --line: #2c3747;
+    --panel: #182231;
+    --key: #243145;
+    --key-border: #3b4b61;
+    --active: #48b6c5;
+    --active-2: #f5c451;
+    --selected: #d7f7fb;
+    --selected-fg: #102027;
+    --shadow: 0 14px 34px rgba(0, 0, 0, 0.32);
+  }}
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--fg);
+}}
+.page {{
+  width: min(1320px, calc(100vw - 32px));
+  margin: 0 auto;
+  padding: 24px 0;
+}}
+header {{
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 18px;
+}}
+h1 {{
+  margin: 0;
+  font-size: 24px;
+  font-weight: 720;
+}}
+.meta {{
+  color: var(--muted);
+  font-size: 13px;
+  margin-top: 6px;
+}}
+.layout {{
+  display: grid;
+  grid-template-columns: minmax(720px, 1.35fr) minmax(340px, 0.65fr);
+  gap: 18px;
+  align-items: start;
+}}
+.panel {{
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+}}
+.keyboard-panel {{
+  padding: 18px;
+  overflow-x: auto;
+}}
+.keyboard {{
+  display: grid;
+  gap: 8px;
+  min-width: 820px;
+}}
+.keyboard-row {{
+  display: flex;
+  gap: 8px;
+}}
+.key {{
+  width: calc(48px * var(--w));
+  min-width: calc(48px * var(--w));
+  height: 48px;
+  border: 1px solid var(--key-border);
+  border-bottom-width: 3px;
+  border-radius: 7px;
+  background: var(--key);
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  cursor: default;
+}}
+.key.active {{
+  border-color: color-mix(in srgb, var(--active) 72%, var(--key-border));
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--active) 28%, transparent);
+  cursor: pointer;
+}}
+.key.related {{
+  outline: 3px solid color-mix(in srgb, var(--active-2) 72%, transparent);
+  outline-offset: 2px;
+}}
+.key.selected {{
+  background: var(--selected);
+  border-color: var(--selected);
+  color: var(--selected-fg);
+}}
+.badge {{
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  min-width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--active);
+  color: white;
+  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}}
+.key.selected .badge {{ background: var(--active-2); color: #172026; }}
+.details {{
+  padding: 18px;
+  min-height: 230px;
+}}
+.details h2 {{
+  margin: 0 0 8px;
+  font-size: 18px;
+}}
+.detail-key {{
+  display: inline-flex;
+  margin-bottom: 12px;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+}}
+.detail-command {{
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}}
+.shortcut-list {{
+  margin-top: 18px;
+  display: grid;
+  gap: 7px;
+}}
+.shortcut-row {{
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  padding: 10px;
+  display: grid;
+  grid-template-columns: 165px 1fr;
+  gap: 5px 10px;
+  cursor: pointer;
+}}
+.shortcut-row:hover,
+.shortcut-row.selected {{
+  border-color: var(--active);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--active) 35%, transparent);
+}}
+.shortcut-key {{
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}}
+.shortcut-label {{ font-size: 13px; font-weight: 650; }}
+.shortcut-group,
+.shortcut-command {{
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}}
+.note {{
+  margin-top: 14px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}}
+@media (max-width: 1080px) {{
+  .layout {{ grid-template-columns: 1fr; }}
+  .keyboard-panel {{ order: 1; }}
+  .details {{ order: 2; }}
+}}
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <div>
+      <h1>Keyboard Shortcuts</h1>
+      <div class="meta">{count} bindings read from {source}</div>
+    </div>
+    <div class="meta">Click a highlighted key or shortcut row.</div>
+  </header>
+  <section class="layout">
+    <div class="panel keyboard-panel">
+      <div class="keyboard" aria-label="Keyboard layout">
+        {keyboard}
+      </div>
+      <div class="note">Live key preview only works for keys delivered to this browser tab. GNOME may consume global Super shortcuts first.</div>
+    </div>
+    <aside class="panel details" aria-live="polite">
+      <h2 id="detail-title">Select a shortcut</h2>
+      <div id="detail-body" class="detail-command">Highlighted keys and rows are generated from the installed my-action metadata.</div>
+    </aside>
+  </section>
+  <section class="shortcut-list" aria-label="Shortcut list">
+    {rows}
+  </section>
+</main>
+<script>
+const shortcuts = {data_json};
+const byKey = new Map();
+for (const item of shortcuts) {{
+  for (const key of item.keys) {{
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(item.index);
+  }}
+}}
+
+const detailTitle = document.getElementById("detail-title");
+const detailBody = document.getElementById("detail-body");
+const keyButtons = Array.from(document.querySelectorAll(".key"));
+const shortcutRows = Array.from(document.querySelectorAll(".shortcut-row"));
+
+function clearSelection() {{
+  for (const key of keyButtons) key.classList.remove("selected", "related");
+  for (const row of shortcutRows) row.classList.remove("selected");
+}}
+
+function commandMarkup(item) {{
+  return `<div class="detail-key">${{escapeHtml(item.key)}}</div>
+    <h2>${{escapeHtml(item.label)}}</h2>
+    <div>${{escapeHtml(item.group)}}</div>
+    <p class="detail-command">${{escapeHtml(item.command)}}</p>`;
+}}
+
+function selectShortcut(index) {{
+  const item = shortcuts[index];
+  if (!item) return;
+  clearSelection();
+  shortcutRows[index]?.classList.add("selected");
+  for (const keyId of item.keys) {{
+    for (const key of keyButtons.filter(button => button.dataset.key === keyId)) {{
+      key.classList.add("related");
+    }}
+  }}
+  detailTitle.textContent = item.label;
+  detailBody.innerHTML = commandMarkup(item);
+}}
+
+function selectKey(keyId) {{
+  const indexes = byKey.get(keyId) || [];
+  if (!indexes.length) return;
+  clearSelection();
+  for (const key of keyButtons.filter(button => button.dataset.key === keyId)) {{
+    key.classList.add("selected");
+  }}
+  for (const index of indexes) shortcutRows[index]?.classList.add("selected");
+  const items = indexes.map(index => shortcuts[index]);
+  detailTitle.textContent = `${{displayKey(keyId)}} shortcuts`;
+  detailBody.innerHTML = items.map(commandMarkup).join("");
+}}
+
+function displayKey(keyId) {{
+  const button = keyButtons.find(item => item.dataset.key === keyId);
+  return button ? button.innerText.trim().replace(/\\n.*/, "") : keyId;
+}}
+
+function eventKeyId(event) {{
+  const lookup = {{
+    " ": "space",
+    "Enter": "return",
+    "Escape": "escape",
+    "Backspace": "backspace",
+    "Tab": "tab",
+    "Shift": "shift",
+    "Alt": "alt",
+    "Control": "ctrl",
+    "Meta": "super",
+    "Super": "super",
+    "-": "minus",
+    "=": "equal",
+    "[": "bracketleft",
+    "]": "bracketright",
+    "\\\\": "backslash",
+    ";": "semicolon",
+    "'": "quote",
+    ",": "comma",
+    ".": "period",
+    "/": "slash",
+  }};
+  if (lookup[event.key]) return lookup[event.key];
+  return event.key.length === 1 ? event.key.toLowerCase() : event.key.toLowerCase();
+}}
+
+function escapeHtml(value) {{
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}}
+
+for (const key of keyButtons) {{
+  key.addEventListener("click", () => selectKey(key.dataset.key));
+}}
+for (const row of shortcutRows) {{
+  row.addEventListener("click", () => selectShortcut(Number(row.dataset.index)));
+}}
+document.addEventListener("keydown", event => {{
+  const keyId = eventKeyId(event);
+  if (byKey.has(keyId)) {{
+    selectKey(keyId);
+  }}
+}});
+if (shortcuts.length) selectShortcut(0);
+</script>
+</body>
+</html>
+"""
+
+
+def write_html(shortcuts: list[Shortcut], action_file: Path, output_path: Path | None = None) -> Path:
+    path = output_path or cache_html_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(render_html(shortcuts, action_file), encoding="utf-8")
+    return path
+
+
+def open_html(path: Path) -> bool:
+    if not os.environ.get("DISPLAY"):
+        return False
+
+    opener = shutil.which("xdg-open")
+    if opener:
+        subprocess.Popen([opener, path.as_uri()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+
+    try:
+        import webbrowser
+    except ImportError:
+        return False
+
+    return webbrowser.open(path.as_uri())
+
+
+def show_gui(shortcuts: list[Shortcut], action_file: Path) -> int:
+    html_path = write_html(shortcuts, action_file)
+    if open_html(html_path):
+        return 0
+
+    print(f"Generated keyboard viewer at {html_path}")
+    print_plain(shortcuts)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--action-file", type=Path, default=Path.home() / ".local/bin/my-action")
+    parser.add_argument("--plain", action="store_true", help="Print the shortcut map to stdout")
+    parser.add_argument("--gui", action="store_true", help="Show the interactive keyboard layout")
+    parser.add_argument("--html-out", type=Path, help="Write the interactive HTML viewer to this path")
+    args = parser.parse_args()
+
+    shortcuts = expand_shortcuts(args.action_file)
+    if args.html_out is not None:
+        html_path = write_html(shortcuts, args.action_file, args.html_out)
+        print(html_path)
+        return 0
+
+    if args.gui and not args.plain:
+        return show_gui(shortcuts, args.action_file)
+
+    print_plain(shortcuts)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

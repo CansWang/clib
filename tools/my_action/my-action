@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# BEGIN_MY_ACTION_SHORTCUTS
+# {"type":"custom","key":"<Super><Alt>Return","action":"terminal","label":"Open Terminal","command":"{my_action} terminal"}
+# {"type":"custom","key":"<Super><Alt>d","action":"toggle-theme","label":"Toggle Dark Light Mode","command":"{my_action} toggle-theme"}
+# {"type":"custom","key":"<Super><Alt>a","action":"apragma-shell","label":"Open Apragma Shell","command":"{my_action} apragma-shell"}
+# {"type":"custom","key":"<Super><Alt>m","action":"monitor","label":"Open System Monitor","command":"{my_action} monitor"}
+# {"type":"custom","key":"<Super><Alt>k","action":"shortcuts","label":"Show Shortcut Map","command":"{my_shortcuts} --gui"}
+# {"type":"gnome-switch","key":"<Super><Alt>{n}","action":"workspace-{n}","label":"Jump To Workspace {n}","workspace":"1..9"}
+# {"type":"gnome-move","key":"<Super><Shift><Alt>{n}","action":"move-workspace-{n}","label":"Move Window To Workspace {n}","workspace":"1..9"}
+# END_MY_ACTION_SHORTCUTS
+
+terminal_bin=${MY_ACTION_TERMINAL:-gnome-terminal}
+home_dir=${MY_ACTION_HOME:-/home/canswang}
+apragma_dir=${MY_ACTION_APRAGMA_DIR:-/home/canswang/apragma}
+conda_sh=${MY_ACTION_CONDA_SH:-/home/canswang/miniconda3/etc/profile.d/conda.sh}
+conda_env=${MY_ACTION_APRAGMA_ENV:-apragma}
+
+require_cmd() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        printf 'my-action: required command not found: %s\n' "$1" >&2
+        exit 127
+    fi
+}
+
+open_terminal() {
+    require_cmd "$terminal_bin"
+    "$terminal_bin" --working-directory="$home_dir" >/dev/null 2>&1 &
+}
+
+toggle_theme() {
+    require_cmd gsettings
+    current=$(gsettings get org.gnome.desktop.interface color-scheme)
+    case "$current" in
+        "'prefer-dark'")
+            gsettings set org.gnome.desktop.interface color-scheme prefer-light
+            ;;
+        *)
+            gsettings set org.gnome.desktop.interface color-scheme prefer-dark
+            ;;
+    esac
+}
+
+open_apragma_shell() {
+    require_cmd "$terminal_bin"
+    "$terminal_bin" \
+        --working-directory="$apragma_dir" \
+        -- bash -lc '
+status=0
+conda_sh=${MY_ACTION_CONDA_SH:-/home/canswang/miniconda3/etc/profile.d/conda.sh}
+conda_env=${MY_ACTION_APRAGMA_ENV:-apragma}
+apragma_dir=${MY_ACTION_APRAGMA_DIR:-/home/canswang/apragma}
+
+if [ -r "$conda_sh" ]; then
+    . "$conda_sh"
+    conda activate "$conda_env" || status=$?
+else
+    echo "Missing conda setup: $conda_sh"
+    status=1
+fi
+
+cd "$apragma_dir" || status=$?
+export APRAGMA_HOME="$apragma_dir"
+export PYTHONPATH="$apragma_dir/src${PYTHONPATH:+:$PYTHONPATH}"
+
+if [ "$status" -ne 0 ]; then
+    echo
+    echo "Apragma shell setup had an error; leaving this terminal open for debugging."
+else
+    echo "Apragma shell ready: ${CONDA_DEFAULT_ENV:-unknown} at $PWD"
+fi
+
+exec bash -i
+' >/dev/null 2>&1 &
+}
+
+open_monitor() {
+    require_cmd "$terminal_bin"
+    if command -v btop >/dev/null 2>&1; then
+        monitor_cmd=btop
+    elif command -v htop >/dev/null 2>&1; then
+        monitor_cmd=htop
+    else
+        printf 'my-action: neither btop nor htop is installed\n' >&2
+        exit 127
+    fi
+    "$terminal_bin" --title="System Monitor" -- bash -lc "exec $monitor_cmd" >/dev/null 2>&1 &
+}
+
+show_shortcuts() {
+    if command -v my-shortcuts >/dev/null 2>&1; then
+        my-shortcuts --gui
+    elif [ -x "$home_dir/.local/bin/my-shortcuts" ]; then
+        "$home_dir/.local/bin/my-shortcuts" --gui
+    else
+        printf 'my-action: my-shortcuts is not installed\n' >&2
+        exit 127
+    fi
+}
+
+show_help() {
+    cat <<'EOF'
+Usage: my-action ACTION
+
+Actions:
+  terminal        Open GNOME Terminal in /home/canswang
+  toggle-theme    Toggle GNOME light/dark mode
+  apragma-shell   Open an apragma conda shell in /home/canswang/apragma
+  monitor         Open btop, falling back to htop
+  shortcuts       Show the shortcut map
+  help            Show this help
+EOF
+}
+
+case "${1:-help}" in
+    terminal)
+        open_terminal
+        ;;
+    toggle-theme)
+        toggle_theme
+        ;;
+    apragma-shell)
+        open_apragma_shell
+        ;;
+    monitor)
+        open_monitor
+        ;;
+    shortcuts)
+        show_shortcuts
+        ;;
+    help|-h|--help)
+        show_help
+        ;;
+    *)
+        printf 'my-action: unknown action: %s\n\n' "$1" >&2
+        show_help >&2
+        exit 64
+        ;;
+esac
