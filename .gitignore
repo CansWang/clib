@@ -3,3 +3,8 @@ bin/
 
 __pycache__/
 *.pyc
+
+.pytest_cache/
+*.egg-info/
+tools/entrymap/build/
+tools/entrymap/dist/

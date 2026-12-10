@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clib-entrymap"
+version = "0.1.0"
+description = "Entry-focused Python runtime and static graph reports"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["pyan3==2.8.1"]
+
+[project.optional-dependencies]
+test = ["pytest==9.0.2"]
+
+[project.scripts]
+entrymap = "entrymap.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
