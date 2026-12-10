@@ -8,8 +8,9 @@ defaults.
 
 - Ubuntu 24.04 with GNOME.
 - `bash`, `python3`, `gsettings`, and `gnome-terminal`.
+- `xdg-open` and a default file manager for the home-folder shortcut.
 - Optional: `btop` or `htop` for the monitor shortcut.
-- Optional: `xdg-open` and a browser for the interactive keyboard viewer.
+- Optional: a browser for the interactive keyboard viewer.
 
 ## Install
 
@@ -34,12 +35,16 @@ bindings read from the installed `my-action` metadata block.
 
 ```sh
 my-action terminal
+my-action home
 my-action toggle-theme
 my-action apragma-shell
 my-action monitor
 my-action shortcuts
 my-action help
 ```
+
+`my-action home` opens `/home/canswang` in the default file manager.
+Set `MY_ACTION_HOME` to override the folder path.
 
 `my-shortcuts` displays the shortcut map:
 
@@ -56,6 +61,7 @@ shortcut rows can be clicked to show the action and executed command.
 
 ```text
 Super+Alt+Return      Open terminal
+Super+Shift+E         Open home folder
 Super+Alt+D           Toggle dark/light mode
 Super+Alt+A           Open apragma working shell
 Super+Alt+M           Open btop/htop monitor terminal

@@ -3,6 +3,7 @@ set -euo pipefail
 
 # BEGIN_MY_ACTION_SHORTCUTS
 # {"type":"custom","key":"<Super><Alt>Return","action":"terminal","label":"Open Terminal","command":"{my_action} terminal"}
+# {"type":"custom","key":"<Super><Shift>e","action":"home","label":"Open Home Folder","command":"{my_action} home"}
 # {"type":"custom","key":"<Super><Alt>d","action":"toggle-theme","label":"Toggle Dark Light Mode","command":"{my_action} toggle-theme"}
 # {"type":"custom","key":"<Super><Alt>a","action":"apragma-shell","label":"Open Apragma Shell","command":"{my_action} apragma-shell"}
 # {"type":"custom","key":"<Super><Alt>m","action":"monitor","label":"Open System Monitor","command":"{my_action} monitor"}
@@ -27,6 +28,11 @@ require_cmd() {
 open_terminal() {
     require_cmd "$terminal_bin"
     "$terminal_bin" --working-directory="$home_dir" >/dev/null 2>&1 &
+}
+
+open_home() {
+    require_cmd xdg-open
+    xdg-open "$home_dir" >/dev/null 2>&1 &
 }
 
 toggle_theme() {
@@ -105,6 +111,7 @@ Usage: my-action ACTION
 
 Actions:
   terminal        Open GNOME Terminal in /home/canswang
+  home            Open the home folder (MY_ACTION_HOME overrides the path)
   toggle-theme    Toggle GNOME light/dark mode
   apragma-shell   Open an apragma conda shell in /home/canswang/apragma
   monitor         Open btop, falling back to htop
@@ -116,6 +123,9 @@ EOF
 case "${1:-help}" in
     terminal)
         open_terminal
+        ;;
+    home)
+        open_home
         ;;
     toggle-theme)
         toggle_theme
